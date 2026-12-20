@@ -2,12 +2,25 @@
 
 Aplikasi Android untuk **Neversaved** — cloud drive pribadi yang menyimpan file di channel Telegram privat milikmu, dengan enkripsi AES-256 untuk metadata dan isi file.
 
-APK dibangun **otomatis di GitHub Actions** setiap kali ada push ke `main` (atau jalankan manual lewat tab **Actions → Build Android APK → Run workflow**). Hasil build bisa diunduh dari:
+APK dibangun **otomatis di GitHub Actions** setiap kali ada push ke `main` (atau jalankan manual lewat tab **Actions → Build Android Release APK → Run workflow**). Hasil build bisa diunduh dari:
 
-1. **Releases** repo ini (file `Neversaved-<nomor build>.apk`), atau
-2. **Actions → Build Android APK → artifact `neversaved-android-apk`**.
+1. **Releases** repo ini (file `Neversaved-1.0.<nomor build>.apk`), atau
+2. **Actions → Build Android Release APK → artifact `neversaved-android-release-apk`**.
 
-> APK yang dihasilkan adalah **debug build** (siap dipasang / sideload, tidak perlu signing manual). Izinkan "Install unknown apps" saat memasang.
+> APK yang dihasilkan adalah **release build bertanda tangan** (bukan debug), ditandatangani dengan kunci rilis tetap dan `versionCode` yang selalu naik (`github.run_number`). 
+> - **Update tanpa uninstall:** pasang APK versi baru langsung di atas versi lama; data, login, dan kunci drive tetap tersimpan.
+> - **Pertama kali pindah dari APK debug lama (build 1–2):** uninstall APK debug sekali karena kunci tanda tangannya berbeda, lalu pasang APK release. Setelah itu update berikutnya tidak perlu uninstall lagi.
+> - Saat pertama memasang APK dari luar Play Store, izinkan "Install unknown apps" / sumber tidak dikenal; Play Protect mungkin menampilkan pemindaian standar.
+
+## Tanda tangan rilis
+
+Workflow menandatangani APK memakai keystore rilis yang disimpan di **GitHub Actions Secrets** repo ini:
+
+- `ANDROID_KEYSTORE_BASE64` — file keystore PKCS12 (RSA 4096, alias `neversaved`, berlaku ~27 tahun), base64.
+- `ANDROID_KEYSTORE_PASSWORD` dan `ANDROID_KEY_PASSWORD` — kata sandi keystore/kunci.
+- `ANDROID_KEY_ALIAS` — `neversaved`.
+
+Salinan cadangan keystore + kata sandinya disimpan **di luar repo** (folder privat di perangkat pemilik). Jangan pernah meng-commit keystore/kata sandi ke repo publik. Jika keystore hilang, update berikutnya tidak akan bisa dipasang di atas APK yang sudah terpasang (harus uninstall). Workflow memverifikasi tanda tangan dengan `apksigner` dan memastikan APK tidak `debuggable` sebelum diunggah. Build lokal `./gradlew assembleRelease` tanpa environment variable `ANDROID_KEYSTORE_*` akan menghasilkan APK unsigned.
 
 ## Fitur aplikasi
 
@@ -98,7 +111,7 @@ cd android && ./gradlew assembleDebug
 ## Struktur repo
 
 ```
-.github/workflows/android.yml   CI: build web + APK, upload artifact & release
+.github/workflows/android.yml   CI: build web + APK release bertanda tangan, upload artifact & release
 android/                        Proyek Android (Capacitor 6, Gradle 8.2.1, AGP 8.2.1)
 capacitor.config.ts             appId com.nevercry.neversaved, webDir www
 www/                            Aset web (diisi saat build CI)
