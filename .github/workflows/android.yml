@@ -1,0 +1,89 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build APK (web + Capacitor)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Android wrapper
+        uses: actions/checkout@v4
+
+      - name: Checkout Neversaved web app
+        uses: actions/checkout@v4
+        with:
+          repository: retflekboyz-ui27/neversaved
+          ref: main
+          path: web-src
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build web app (static export)
+        working-directory: web-src
+        run: |
+          npm install --no-audit --no-fund
+          npm run build:android
+
+      - name: Copy web build into www
+        run: |
+          rm -rf www
+          mkdir -p www
+          cp -R web-src/.next-export/. www/
+          test -f www/index.html
+
+      - name: Install Capacitor dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk "Neversaved-${GITHUB_RUN_NUMBER:-local}.apk"
+          ls -lh Neversaved-*.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: neversaved-android-apk
+          path: Neversaved-*.apk
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: Neversaved Android build ${{ github.run_number }}
+          body: |
+            APK debug Neversaved, dibangun otomatis dari commit `${{ github.sha }}`.
+
+            - Web app: https://github.com/retflekboyz-ui27/neversaved
+            - Demo web: https://neversaved.vercel.app
+            - Isi APK: Neversaved web (static export) + Capacitor Android + bridge unduhan native.
+          files: Neversaved-*.apk
+          make_latest: true
