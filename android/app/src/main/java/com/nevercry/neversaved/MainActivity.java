@@ -1,7 +1,11 @@
 package com.nevercry.neversaved;
 
+import android.app.KeyguardManager;
 import android.content.ContentValues;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.media.MediaMetadataRetriever;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -11,26 +15,34 @@ import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebViewClient;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
-import java.util.ArrayDeque;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -43,26 +55,46 @@ import javax.crypto.spec.GCMParameterSpec;
 public class MainActivity extends BridgeActivity {
     private static final String SECURE_PREFS = "neversaved_secure";
     private static final String SECURE_KEY_ALIAS = "neversaved_secure_key_v1";
+    private static final String THUMB_KEY_ALIAS = "neversaved_thumb_key_v1";
     private static final Object SECURE_LOCK = new Object();
+    private static final Object THUMB_LOCK = new Object();
+
+    private static final String APP_PREFS = "neversaved_app";
+    private static final String PREF_APP_LOCK = "app_lock_enabled";
+    private static final String PREF_SCREEN_SECURE = "screen_secure_enabled";
+    private static final String PREF_THUMB_ENCRYPT = "thumb_encrypt_enabled";
+    private static final int REQ_APP_LOCK = 41273;
 
     private static final String STREAM_PREFIX = "/__ns_stream/";
-    private static final int STREAM_MAX_PENDING = 3;
-    private static final long STREAM_EST_CHUNK = 512L * 1024L;
-    private static final long STREAM_HIGH_WATER = 2L * 1024L * 1024L;
-    private static final long STREAM_TIMEOUT_MS = 45000L;
 
-    private final ConcurrentHashMap<Integer, StreamSession> streamSessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, JsStreamSession> streamSessions = new ConcurrentHashMap<>();
     private final AtomicInteger streamSeq = new AtomicInteger(1);
-    private volatile boolean destroyed = false;
+    volatile boolean appDestroyed = false;
 
     private OutputStream dlOut;
     private Uri dlUri;
     private File dlFile;
     private String dlLocation;
 
+    private NativePlayerOverlay playerOverlay;
+    private int savedSystemUi = 0;
+    private boolean savedSystemUiValid = false;
+
+    private volatile boolean lockPromptShowing = false;
+    private volatile boolean lockPending = false;
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        SharedPreferences prefs = getSharedPreferences(APP_PREFS, MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_APP_LOCK, false)) lockPending = true;
+        if (prefs.getBoolean(PREF_SCREEN_SECURE, false)) {
+            try {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            } catch (Exception ignored) {}
+        }
+
         if (bridge != null && bridge.getWebView() != null) {
             final WebView webView = bridge.getWebView();
             webView.addJavascriptInterface(new NativeBridge(), "NeversavedNative");
@@ -78,8 +110,25 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        maybePromptAppLock();
+    }
+
+    @Override
+    public void onStop() {
+        if (playerOverlay != null) playerOverlay.pauseForBackground();
+        if (isAppLockEnabledInternal() && !lockPromptShowing) lockPending = true;
+        super.onStop();
+    }
+
+    @Override
     public void onBackPressed() {
-        if (bridge != null && bridge.getWebView() != null && !destroyed) {
+        if (playerOverlay != null) {
+            playerOverlay.closeByUser();
+            return;
+        }
+        if (bridge != null && bridge.getWebView() != null && !appDestroyed) {
             try {
                 bridge.getWebView().evaluateJavascript(
                     "(function(){try{return !!(window.__nsHandleBack&&window.__nsHandleBack());}catch(e){return false;}})()",
@@ -99,10 +148,87 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_APP_LOCK) {
+            lockPromptShowing = false;
+            if (resultCode == RESULT_OK) {
+                lockPending = false;
+            } else {
+                Toast.makeText(this, "Verifikasi diperlukan untuk membuka Neversaved.", Toast.LENGTH_SHORT).show();
+                finishAffinity();
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    private boolean isAppLockEnabledInternal() {
+        try {
+            return getSharedPreferences(APP_PREFS, MODE_PRIVATE).getBoolean(PREF_APP_LOCK, false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean isDeviceSecureInternal() {
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+            return km != null && km.isDeviceSecure();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void maybePromptAppLock() {
+        if (appDestroyed || !isAppLockEnabledInternal() || !lockPending || lockPromptShowing) return;
+        if (!isDeviceSecureInternal()) {
+            lockPending = false;
+            return;
+        }
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+            if (km == null) {
+                lockPending = false;
+                return;
+            }
+            Intent intent = km.createConfirmDeviceCredentialIntent(
+                "Neversaved terkunci",
+                "Verifikasi perangkat untuk membuka aplikasi"
+            );
+            if (intent == null) {
+                Toast.makeText(this, "Verifikasi perangkat tidak tersedia.", Toast.LENGTH_SHORT).show();
+                finishAffinity();
+                return;
+            }
+            lockPromptShowing = true;
+            startActivityForResult(intent, REQ_APP_LOCK);
+        } catch (Exception e) {
+            lockPromptShowing = false;
+            Toast.makeText(this, "Tidak dapat menampilkan verifikasi perangkat.", Toast.LENGTH_SHORT).show();
+            finishAffinity();
+        }
+    }
+
+    @Override
     public void onDestroy() {
-        destroyed = true;
-        ArrayList<StreamSession> open = new ArrayList<>(streamSessions.values());
-        for (StreamSession session : open) {
+        appDestroyed = true;
+        NativePlayerOverlay overlay = playerOverlay;
+        playerOverlay = null;
+        if (overlay != null) {
+            try {
+                overlay.destroyQuietly();
+            } catch (Exception ignored) {}
+            try {
+                ViewGroup parent = (ViewGroup) overlay.getParent();
+                if (parent != null) parent.removeView(overlay);
+            } catch (Exception ignored) {}
+        }
+        restoreSystemUi();
+        try {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } catch (Exception ignored) {}
+        ArrayList<JsStreamSession> open = new ArrayList<>(streamSessions.values());
+        for (JsStreamSession session : open) {
             try {
                 session.close();
             } catch (Exception ignored) {}
@@ -111,8 +237,17 @@ public class MainActivity extends BridgeActivity {
         super.onDestroy();
     }
 
-    private WebView currentWebView() {
-        if (destroyed || bridge == null) return null;
+    private void restoreSystemUi() {
+        if (!savedSystemUiValid) return;
+        try {
+            View decor = getWindow().getDecorView();
+            decor.setSystemUiVisibility(savedSystemUi);
+        } catch (Exception ignored) {}
+        savedSystemUiValid = false;
+    }
+
+    WebView currentWebView() {
+        if (appDestroyed || bridge == null) return null;
         try {
             return bridge.getWebView();
         } catch (Exception e) {
@@ -120,9 +255,43 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private void failSession(int id, String message) {
-        StreamSession session = streamSessions.get(id);
-        if (session != null) session.fail(message);
+    void evalJs(final String js, final ValueCallback<String> cb) {
+        final WebView wv = currentWebView();
+        if (wv == null) {
+            if (cb != null) cb.onReceiveValue(null);
+            return;
+        }
+        try {
+            boolean posted = wv.post(() -> {
+                if (appDestroyed) {
+                    if (cb != null) cb.onReceiveValue(null);
+                    return;
+                }
+                try {
+                    wv.evaluateJavascript(js, value -> {
+                        if (cb != null) cb.onReceiveValue(value);
+                    });
+                } catch (Exception e) {
+                    if (cb != null) cb.onReceiveValue(null);
+                }
+            });
+            if (!posted && cb != null) cb.onReceiveValue(null);
+        } catch (Exception e) {
+            if (cb != null) cb.onReceiveValue(null);
+        }
+    }
+
+    JsStreamSession openStreamSession(String token, long start, long end) {
+        int id = streamSeq.getAndIncrement();
+        long safeEnd = Math.max(start, end);
+        JsStreamSession session = new JsStreamSession(this, id, token, start, safeEnd);
+        streamSessions.put(id, session);
+        session.dispatchStart();
+        return session;
+    }
+
+    void removeStreamSession(int id, JsStreamSession session) {
+        streamSessions.remove(id, session);
     }
 
     private static String jsString(String value) {
@@ -147,14 +316,14 @@ public class MainActivity extends BridgeActivity {
                     sb.append("\\t");
                     break;
                 default:
-                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    if (c < 0x20) sb.append(String.format(Locale.US, "\\u%04x", (int) c));
                     else sb.append(c);
             }
         }
         return sb.append('"').toString();
     }
 
-    /* ---------- Streaming native (pengganti Service Worker di APK) ---------- */
+    /* ---------- Streaming WebView (fallback) ---------- */
 
     private WebResourceResponse interceptStreamRequest(WebResourceRequest request) {
         if (request == null) return null;
@@ -197,7 +366,7 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         }
-        if (rangeHeader != null && rangeHeader.trim().toLowerCase().startsWith("bytes=")) {
+        if (rangeHeader != null && rangeHeader.trim().toLowerCase(Locale.US).startsWith("bytes=")) {
             try {
                 String spec = rangeHeader.trim().substring(6).trim();
                 int comma = spec.indexOf(',');
@@ -258,243 +427,134 @@ public class MainActivity extends BridgeActivity {
             );
         }
 
-        int id = streamSeq.getAndIncrement();
-        StreamSession session = new StreamSession(id, token, start, end);
-        streamSessions.put(id, session);
-        session.dispatchStart();
+        JsStreamSession session = openStreamSession(token, start, end);
         return new WebResourceResponse(mime, null, status, reason, headers, session);
     }
 
-    private final class StreamSession extends InputStream {
-        final int id;
-        final String token;
-        final long start;
-        final long end;
-        final Object lock = new Object();
-        final ArrayDeque<byte[]> queue = new ArrayDeque<>();
-        int headOffset = 0;
-        long bufferedBytes = 0;
-        int pendingPulls = 0;
-        boolean ended = false;
-        boolean closed = false;
-        String error = null;
-        long lastActivity = System.currentTimeMillis();
+    private void notifyNativePlayerEvent(String type, long positionMs, long durationMs, String message) {
+        if (appDestroyed) return;
+        double posSec = Math.max(0L, positionMs) / 1000.0;
+        double durSec = Math.max(0L, durationMs) / 1000.0;
+        String js =
+            "window.__nsNativePlayerEvent&&window.__nsNativePlayerEvent(" +
+            jsString(type == null ? "closed" : type) + "," + posSec + "," + durSec + "," +
+            jsString(message == null ? "" : message) + ")";
+        evalJs(js, null);
+    }
 
-        StreamSession(int id, String token, long start, long end) {
-            this.id = id;
-            this.token = token;
-            this.start = start;
-            this.end = end;
-        }
+    private void notifyThumbEvent(String token, String base64, String error) {
+        if (appDestroyed) return;
+        String js =
+            "window.__nsThumbEvent&&window.__nsThumbEvent(" +
+            jsString(token) + "," + (base64 != null ? "true" : "false") + "," +
+            jsString(base64 != null ? base64 : (error == null ? "Gagal membuat thumbnail" : error)) + ")";
+        evalJs(js, null);
+    }
 
-        void dispatchStart() {
-            final WebView wv = currentWebView();
-            if (wv == null) {
-                fail("WebView tidak tersedia");
-                return;
-            }
-            final String js =
-                "(function(){try{return !!(window.__nsNativeStreamStart&&window.__nsNativeStreamStart(" +
-                id + "," + jsString(token) + "," + start + "," + end +
-                "));}catch(e){return false;}})()";
+    private void startNativePlayer(
+        final String token,
+        final long size,
+        final String mime,
+        final String name,
+        final long startAtMs
+    ) {
+        if (appDestroyed) return;
+        if (playerOverlay != null) {
+            NativePlayerOverlay old = playerOverlay;
+            playerOverlay = null;
             try {
-                wv.post(() -> {
-                    if (destroyed) {
-                        fail("Aplikasi ditutup");
-                        return;
-                    }
-                    try {
-                        wv.evaluateJavascript(js, value -> {
-                            if (!"true".equals(value)) fail("Stream belum siap");
-                        });
-                    } catch (Exception e) {
-                        fail("Stream gagal dimulai");
-                    }
-                });
-            } catch (Exception e) {
-                fail("Stream gagal dimulai");
-            }
-        }
-
-        void dispatchPull() {
-            final WebView wv = currentWebView();
-            if (wv == null) {
-                fail("WebView tidak tersedia");
-                return;
-            }
-            final String js =
-                "(function(){try{return !!(window.__nsNativeStreamPull&&window.__nsNativeStreamPull(" +
-                id + "));}catch(e){return false;}})()";
+                old.destroyQuietly();
+            } catch (Exception ignored) {}
             try {
-                wv.post(() -> {
-                    boolean open;
-                    synchronized (lock) {
-                        open = !closed && error == null && !ended;
-                        if (!open) {
-                            pendingPulls = Math.max(0, pendingPulls - 1);
-                        }
-                    }
-                    if (!open) return;
-                    if (destroyed) {
-                        fail("Aplikasi ditutup");
-                        return;
-                    }
-                    try {
-                        wv.evaluateJavascript(js, value -> {
-                            if (!"true".equals(value)) fail("Stream tidak merespons");
-                        });
-                    } catch (Exception e) {
-                        fail("Stream gagal");
-                    }
-                });
-            } catch (Exception e) {
-                fail("Stream gagal");
-            }
-        }
-
-        void requestMoreIfNeeded() {
-            int count = 0;
-            synchronized (lock) {
-                if (closed || ended || error != null) return;
-                while (
-                    pendingPulls < STREAM_MAX_PENDING &&
-                    bufferedBytes + (long) pendingPulls * STREAM_EST_CHUNK < STREAM_HIGH_WATER
-                ) {
-                    pendingPulls++;
-                    count++;
-                }
-            }
-            for (int i = 0; i < count; i++) dispatchPull();
-        }
-
-        boolean writeChunk(byte[] data) {
-            synchronized (lock) {
-                if (closed) return false;
-                pendingPulls = Math.max(0, pendingPulls - 1);
-                if (data != null && data.length > 0) {
-                    queue.addLast(data);
-                    bufferedBytes += data.length;
-                    lastActivity = System.currentTimeMillis();
-                }
-                lock.notifyAll();
-            }
-            requestMoreIfNeeded();
-            return true;
-        }
-
-        void finish() {
-            synchronized (lock) {
-                ended = true;
-                lock.notifyAll();
-            }
-            streamSessions.remove(id, this);
-        }
-
-        void fail(String message) {
-            synchronized (lock) {
-                if (closed) return;
-                if (error == null) error = message == null ? "Stream gagal" : message;
-                lock.notifyAll();
-            }
-            streamSessions.remove(id, this);
-        }
-
-        void dispatchCancel() {
-            final WebView wv = currentWebView();
-            if (wv == null) return;
-            final String js =
-                "(function(){try{if(window.__nsNativeStreamCancel)window.__nsNativeStreamCancel(" +
-                id + ");}catch(e){}})()";
-            try {
-                wv.post(() -> {
-                    if (destroyed) return;
-                    try {
-                        wv.evaluateJavascript(js, null);
-                    } catch (Exception ignored) {}
-                });
+                ViewGroup oldParent = (ViewGroup) old.getParent();
+                if (oldParent != null) oldParent.removeView(old);
             } catch (Exception ignored) {}
         }
-
-        @Override
-        public int read() throws IOException {
-            byte[] one = new byte[1];
-            int n = read(one, 0, 1);
-            return n <= 0 ? -1 : (one[0] & 0xff);
+        BridgeMediaDataSource source;
+        try {
+            source = new BridgeMediaDataSource(this, token, size);
+        } catch (Exception e) {
+            notifyNativePlayerEvent("error", 0, 0, "Sumber media tidak tersedia.");
+            return;
         }
+        boolean audioOnly = mime != null && mime.toLowerCase(Locale.US).startsWith("audio/");
+        final NativePlayerOverlay[] holder = new NativePlayerOverlay[1];
+        NativePlayerOverlay overlay = new NativePlayerOverlay(
+            this,
+            source,
+            name,
+            audioOnly,
+            startAtMs,
+            (type, positionMs, durationMs, error) -> runOnUiThread(() ->
+                handlePlayerFinished(holder[0], type, positionMs, durationMs, error)
+            )
+        );
+        holder[0] = overlay;
+        playerOverlay = overlay;
 
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            if (b == null) throw new NullPointerException();
-            if (off < 0 || len < 0 || off + len > b.length) throw new IndexOutOfBoundsException();
-            if (len == 0) return 0;
-            int copied;
-            synchronized (lock) {
-                while (true) {
-                    if (closed) return -1;
-                    if (bufferedBytes > 0) {
-                        byte[] head = queue.peekFirst();
-                        if (head == null) {
-                            bufferedBytes = 0;
-                            headOffset = 0;
-                            continue;
-                        }
-                        int avail = head.length - headOffset;
-                        copied = Math.min(len, avail);
-                        System.arraycopy(head, headOffset, b, off, copied);
-                        headOffset += copied;
-                        bufferedBytes -= copied;
-                        if (headOffset >= head.length) {
-                            queue.removeFirst();
-                            headOffset = 0;
-                        }
-                        lastActivity = System.currentTimeMillis();
-                        break;
-                    }
-                    if (error != null) throw new IOException(error);
-                    if (ended) return -1;
-                    if (System.currentTimeMillis() - lastActivity > STREAM_TIMEOUT_MS) {
-                        error = "Koneksi streaming terlalu lama";
-                        lock.notifyAll();
-                        throw new IOException(error);
-                    }
-                    requestMoreIfNeeded();
-                    try {
-                        lock.wait(1000L);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("Stream dihentikan");
-                    }
-                }
-            }
-            requestMoreIfNeeded();
-            return copied;
+        ViewGroup parent = null;
+        try {
+            parent = findViewById(android.R.id.content);
+        } catch (Exception ignored) {}
+        if (parent == null) {
+            playerOverlay = null;
+            overlay.destroyQuietly();
+            notifyNativePlayerEvent("error", 0, 0, "Tampilan pemutar tidak tersedia.");
+            return;
         }
+        parent.addView(
+            overlay,
+            new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        );
+        try {
+            View decor = getWindow().getDecorView();
+            if (!savedSystemUiValid) {
+                savedSystemUi = decor.getSystemUiVisibility();
+                savedSystemUiValid = true;
+            }
+            decor.setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
+                View.SYSTEM_UI_FLAG_FULLSCREEN |
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE |
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            );
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } catch (Exception ignored) {}
+    }
 
-        @Override
-        public int available() {
-            synchronized (lock) {
-                return (int) Math.min(Integer.MAX_VALUE, bufferedBytes);
-            }
+    private void handlePlayerFinished(
+        NativePlayerOverlay which,
+        String type,
+        long positionMs,
+        long durationMs,
+        String error
+    ) {
+        if (which == null) return;
+        if (playerOverlay == which) {
+            playerOverlay = null;
+            try {
+                ViewGroup parent = (ViewGroup) which.getParent();
+                if (parent != null) parent.removeView(which);
+            } catch (Exception ignored) {}
+            restoreSystemUi();
+            try {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } catch (Exception ignored) {}
+            notifyNativePlayerEvent(type, positionMs, durationMs, error);
         }
+    }
 
-        @Override
-        public void close() {
-            boolean changed = false;
-            synchronized (lock) {
-                if (!closed) {
-                    closed = true;
-                    queue.clear();
-                    headOffset = 0;
-                    bufferedBytes = 0;
-                    lock.notifyAll();
-                    changed = true;
-                }
-            }
-            if (changed) {
-                streamSessions.remove(id, this);
-                dispatchCancel();
-            }
-        }
+    /* ---------- Keystore: data aman & thumbnail terenkripsi ---------- */
+
+    private static String messageOf(Throwable t) {
+        if (t == null) return "kesalahan tidak diketahui";
+        String m = t.getMessage();
+        return m == null || m.isEmpty() ? t.getClass().getSimpleName() : m;
     }
 
     public class NativeBridge {
@@ -592,11 +652,11 @@ public class MainActivity extends BridgeActivity {
             cancelInternal();
         }
 
-        // ---------- Streaming native (video/audio via Range request) ----------
+        // ---------- Streaming native ----------
 
         @JavascriptInterface
         public boolean streamWrite(int id, String base64) {
-            StreamSession session = streamSessions.get(id);
+            JsStreamSession session = streamSessions.get(id);
             if (session == null) return false;
             try {
                 byte[] data = Base64.decode(base64 == null ? "" : base64, Base64.DEFAULT);
@@ -609,14 +669,241 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void streamEnd(int id) {
-            StreamSession session = streamSessions.get(id);
+            JsStreamSession session = streamSessions.get(id);
             if (session != null) session.finish();
         }
 
         @JavascriptInterface
         public void streamFail(int id, String message) {
-            StreamSession session = streamSessions.get(id);
+            JsStreamSession session = streamSessions.get(id);
             if (session != null) session.fail(message);
+        }
+
+        // ---------- Pemutar media native ----------
+
+        @JavascriptInterface
+        public boolean playMedia(String token, long size, String mime, String name, double startAtSec) {
+            if (token == null || token.isEmpty() || size <= 0) return false;
+            double sec = startAtSec;
+            if (Double.isNaN(sec) || Double.isInfinite(sec) || sec < 0) sec = 0;
+            final long startMs = Math.round(sec * 1000.0);
+            final String fToken = token;
+            final long fSize = size;
+            final String fMime = mime;
+            final String fName = name;
+            runOnUiThread(() -> startNativePlayer(fToken, fSize, fMime, fName, startMs));
+            return true;
+        }
+
+        @JavascriptInterface
+        public void closeMedia() {
+            runOnUiThread(() -> {
+                if (playerOverlay != null) playerOverlay.closeByUser();
+            });
+        }
+
+        @JavascriptInterface
+        public boolean requestVideoThumb(final String token, final long size, final String name) {
+            if (token == null || token.isEmpty() || size <= 0) return false;
+            new Thread(() -> {
+                MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+                BridgeMediaDataSource ds = new BridgeMediaDataSource(MainActivity.this, token, size);
+                Bitmap frame = null;
+                String b64 = null;
+                String error = null;
+                try {
+                    retriever.setDataSource(ds);
+                    long durMs = 0;
+                    try {
+                        String d = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                        if (d != null) durMs = Long.parseLong(d.trim());
+                    } catch (Exception ignored) {}
+                    long seekMs = durMs > 0 ? Math.min(Math.max(100L, durMs / 10L), 5000L) : 100L;
+                    frame = retriever.getFrameAtTime(seekMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    if (frame == null) {
+                        frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    }
+                    if (frame != null) {
+                        Bitmap out = frame;
+                        int fw = frame.getWidth();
+                        int fh = frame.getHeight();
+                        if (fw > 480 && fh > 0) {
+                            int nh = Math.max(1, Math.round(fh * (480f / (float) fw)));
+                            out = Bitmap.createScaledBitmap(frame, 480, nh, true);
+                        }
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                        out.compress(Bitmap.CompressFormat.JPEG, 72, baos);
+                        b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                        if (out != frame) out.recycle();
+                    } else {
+                        error = "Frame video tidak tersedia";
+                    }
+                } catch (Throwable t) {
+                    error = messageOf(t);
+                } finally {
+                    if (frame != null) {
+                        try {
+                            frame.recycle();
+                        } catch (Exception ignored) {}
+                    }
+                    try {
+                        ds.close();
+                    } catch (Exception ignored) {}
+                    try {
+                        retriever.release();
+                    } catch (Exception ignored) {}
+                }
+                final String finalB64 = b64;
+                final String finalError = error;
+                runOnUiThread(() -> notifyThumbEvent(token, finalB64, finalError));
+            }, "ns-thumb").start();
+            return true;
+        }
+
+        // ---------- Privasi native ----------
+
+        @JavascriptInterface
+        public boolean isAppLockEnabled() {
+            return isAppLockEnabledInternal();
+        }
+
+        @JavascriptInterface
+        public boolean isDeviceSecure() {
+            return isDeviceSecureInternal();
+        }
+
+        @JavascriptInterface
+        public boolean setAppLockEnabled(boolean enabled) {
+            if (enabled && !isDeviceSecureInternal()) return false;
+            try {
+                getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_APP_LOCK, enabled)
+                    .apply();
+            } catch (Exception e) {
+                return false;
+            }
+            if (enabled) lockPending = true;
+            else lockPending = false;
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean isScreenSecureEnabled() {
+            try {
+                return getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                    .getBoolean(PREF_SCREEN_SECURE, false);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean setScreenSecureEnabled(final boolean enabled) {
+            try {
+                getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_SCREEN_SECURE, enabled)
+                    .apply();
+            } catch (Exception e) {
+                return false;
+            }
+            runOnUiThread(() -> {
+                try {
+                    if (enabled) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                    else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                } catch (Exception ignored) {}
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean isThumbEncryptionEnabled() {
+            try {
+                return getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                    .getBoolean(PREF_THUMB_ENCRYPT, false);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean setThumbEncryptionEnabled(boolean enabled) {
+            try {
+                getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_THUMB_ENCRYPT, enabled)
+                    .apply();
+            } catch (Exception e) {
+                return false;
+            }
+            if (!enabled) thumbCacheClear();
+            return true;
+        }
+
+        // ---------- Cache thumbnail terenkripsi ----------
+
+        @JavascriptInterface
+        public boolean thumbCacheSet(String key, String value) {
+            if (key == null || key.isEmpty() || value == null) return false;
+            if (!isThumbEncryptionEnabledInternal()) return false;
+            synchronized (THUMB_LOCK) {
+                try {
+                    String encrypted = encryptString(THUMB_KEY_ALIAS, value);
+                    File file = new File(thumbDir(), thumbFileName(key));
+                    try (FileOutputStream out = new FileOutputStream(file)) {
+                        out.write(encrypted.getBytes(StandardCharsets.UTF_8));
+                    }
+                    return true;
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public String thumbCacheGet(String key) {
+            if (key == null || key.isEmpty()) return null;
+            if (!isThumbEncryptionEnabledInternal()) return null;
+            synchronized (THUMB_LOCK) {
+                try {
+                    File file = new File(thumbDir(), thumbFileName(key));
+                    if (!file.exists()) return null;
+                    byte[] raw = readFileBytes(file);
+                    String stored = new String(raw, StandardCharsets.UTF_8);
+                    return decryptString(THUMB_KEY_ALIAS, stored);
+                } catch (Exception e) {
+                    return null;
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public void thumbCacheRemove(String key) {
+            if (key == null || key.isEmpty()) return;
+            synchronized (THUMB_LOCK) {
+                try {
+                    File file = new File(thumbDir(), thumbFileName(key));
+                    if (file.exists()) file.delete();
+                } catch (Exception ignored) {}
+            }
+        }
+
+        @JavascriptInterface
+        public void thumbCacheClear() {
+            synchronized (THUMB_LOCK) {
+                try {
+                    File dir = thumbDir();
+                    File[] files = dir.listFiles();
+                    if (files != null) {
+                        for (File f : files) {
+                            try {
+                                f.delete();
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
         }
 
         // ---------- Penyimpanan aman (Android Keystore AES-GCM) ----------
@@ -631,7 +918,7 @@ public class MainActivity extends BridgeActivity {
                     SharedPreferences prefs = getSharedPreferences(SECURE_PREFS, MODE_PRIVATE);
                     String stored = prefs.getString("k_" + name, null);
                     if (stored == null) return null;
-                    return secureDecrypt(stored);
+                    return decryptString(SECURE_KEY_ALIAS, stored);
                 } catch (Exception e) {
                     return null;
                 }
@@ -643,7 +930,7 @@ public class MainActivity extends BridgeActivity {
             if (name == null || name.isEmpty() || value == null) return false;
             synchronized (SECURE_LOCK) {
                 try {
-                    String encrypted = secureEncrypt(value);
+                    String encrypted = encryptString(SECURE_KEY_ALIAS, value);
                     SharedPreferences prefs = getSharedPreferences(SECURE_PREFS, MODE_PRIVATE);
                     return prefs.edit().putString("k_" + name, encrypted).commit();
                 } catch (Exception e) {
@@ -664,15 +951,48 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private SecretKey getOrCreateSecretKey() throws Exception {
+    private boolean isThumbEncryptionEnabledInternal() {
+        try {
+            return getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                .getBoolean(PREF_THUMB_ENCRYPT, false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private File thumbDir() {
+        File dir = new File(getFilesDir(), "ns_thumbs");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private String thumbFileName(String key) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest((key == null ? "" : key).getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) sb.append(String.format(Locale.US, "%02x", b & 0xff));
+        return sb.append(".bin").toString();
+    }
+
+    private static byte[] readFileBytes(File file) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private SecretKey getOrCreateSecretKey(String alias) throws Exception {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
-        if (ks.containsAlias(SECURE_KEY_ALIAS)) {
-            KeyStore.Entry entry = ks.getEntry(SECURE_KEY_ALIAS, null);
+        if (ks.containsAlias(alias)) {
+            KeyStore.Entry entry = ks.getEntry(alias, null);
             if (entry instanceof KeyStore.SecretKeyEntry) {
                 return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
             }
-            ks.deleteEntry(SECURE_KEY_ALIAS);
+            ks.deleteEntry(alias);
         }
         KeyGenerator generator = KeyGenerator.getInstance(
             KeyProperties.KEY_ALGORITHM_AES,
@@ -680,7 +1000,7 @@ public class MainActivity extends BridgeActivity {
         );
         generator.init(
             new KeyGenParameterSpec.Builder(
-                SECURE_KEY_ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -691,21 +1011,21 @@ public class MainActivity extends BridgeActivity {
         return generator.generateKey();
     }
 
-    private String secureEncrypt(String plain) throws Exception {
+    private String encryptString(String alias, String plain) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey());
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey(alias));
         byte[] iv = cipher.getIV();
         byte[] ct = cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8));
         return Base64.encodeToString(iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(ct, Base64.NO_WRAP);
     }
 
-    private String secureDecrypt(String stored) throws Exception {
+    private String decryptString(String alias, String stored) throws Exception {
         int idx = stored.indexOf(':');
         if (idx <= 0) throw new IllegalArgumentException("Format data aman tidak valid");
         byte[] iv = Base64.decode(stored.substring(0, idx), Base64.NO_WRAP);
         byte[] ct = Base64.decode(stored.substring(idx + 1), Base64.NO_WRAP);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), new GCMParameterSpec(128, iv));
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(alias), new GCMParameterSpec(128, iv));
         return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
     }
 

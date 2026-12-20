@@ -37,7 +37,9 @@ Salinan cadangan keystore + kata sandinya disimpan **di luar repo** (folder priv
   - Unggah versi baru file; semua versi lama bisa diunduh dari detail file.
 - **Fitur**
   - **Tidak minta sandi tiap buka APK** — sesi login dan kunci drive disimpan terenkripsi di Android Keystore; baru minta sandi lagi jika kamu menekan **Kunci** atau **Keluar akun** (atau setelah uninstall).
-  - **Galeri & streaming** — swipe foto/video, streaming video/audio langsung via Range request (di APK memakai bridge native `NeversavedNative.streamWrite/streamEnd/streamFail`, bukan Service Worker) tanpa mengunduh seluruh file, thumbnail gambar/video dari frame stream, dan tap area tengah untuk menyembunyikan/menampilkan bilah atas & bawah.
+  - **Galeri & streaming** — swipe foto/video, streaming video/audio langsung tanpa mengunduh seluruh file, thumbnail gambar/video (video memakai `MediaMetadataRetriever` native), dan tap area tengah untuk menyembunyikan/menampilkan bilah atas & bawah.
+  - **Pemutar media native Android** — video dan audio diputar oleh `MediaPlayer` + `TextureView` + `BridgeMediaDataSource` (membaca potongan byte terenkripsi dari stream Telegram), **bukan** elemen `<video>` WebView. Kontrol native: putar/jeda, seek bar, posisi/waktu, tombol kembali, tap untuk sembunyikan kontrol, auto-hide, lanjut posisi terakhir, dan autoplay ke item berikutnya. Tetap berada di atas WebView sehingga halaman web tetap hidup.
+  - **Privasi native (Pengaturan → Keamanan → Privasi)** — tiga opsi yang benar-benar berfungsi di APK: **Kunci aplikasi** (verifikasi PIN/pola/sidik jari/kunci layar perangkat lewat `KeyguardManager` saat membuka aplikasi dan saat kembali dari latar belakang; batal = aplikasi ditutup), **Blokir tangkapan layar** (`WindowManager.LayoutParams.FLAG_SECURE`, tersimpan permanen), dan **Enkripsi thumbnail** (cache thumbnail permanen di `files/ns_thumbs`, dienkripsi AES-256-GCM dengan kunci Android Keystore; mematikan opsi langsung menghapus cache).
   - **Navigasi kembali** — gesture/tombol Back Android kembali ke tab/halaman sebelumnya (menutup galeri, detail, dialog, atau subhalaman Pengaturan lebih dulu) dan hanya keluar aplikasi dari halaman awal.
   - **Lainnya** — berbagi, jeda/lanjutkan transfer, pengaturan (tema, grid, batas ukuran file, retry, transfer paralel), ikon launcher & splash dari logo kaca Neversaved.
 
@@ -77,12 +79,36 @@ per 512 KB (base64) dan ditulis ke:
 
 Toast konfirmasi lokasi penyimpanan akan muncul setelah unduhan selesai.
 
-Untuk streaming video/audio, `MainActivity` mencegat request `https://localhost/__ns_stream/...`
-lewat `WebViewClient` (termasuk `Range` request), lalu meminta potongan byte terenkripsi dari
-halaman web via `__nsNativeStreamStart/Pull/Cancel` dan `NeversavedNative.streamWrite/streamEnd/streamFail`.
-Dengan begitu video langsung diputar dan thumbnail video bisa dibuat tanpa menunggu unduhan penuh
-maupun bergantung pada Service Worker. Gesture Back Android diteruskan ke handler riwayat navigasi
-web (`__nsHandleBack`) sebelum keluar aplikasi.
+Untuk streaming video/audio, ada dua jalur native di `MainActivity`:
+
+1. **Pemutar native (utama)** — `playMedia(token, size, mime, name, startAtSec)` membuat
+   `BridgeMediaDataSource` (turunan `MediaDataSource` API 23+) yang membuka `JsStreamSession`
+   untuk setiap posisi/seek. `JsStreamSession` meminta potongan byte dari halaman web lewat
+   `__nsNativeStreamStart / __nsNativeStreamPull / __nsNativeStreamCancel` dan menerima data lewat
+   `NeversavedNative.streamWrite / streamEnd / streamFail`. `NativePlayerOverlay` memutar file dengan
+   `MediaPlayer` + `TextureView` di atas WebView, dengan kontrol dan event kembali ke JS
+   (`window.__nsNativePlayerEvent`). Tidak memakai `<video>` WebView.
+2. **Fallback WebView** — `MainActivity` tetap bisa mencegat request `https://localhost/__ns_stream/...`
+   lewat `WebViewClient` (termasuk `Range` request) dan menyajikan `JsStreamSession` sebagai
+   `WebResourceResponse` untuk browser/fallback web.
+
+Thumbnail video di APK dibuat oleh `requestVideoThumb(token, size, name)` di thread terpisah memakai
+`MediaMetadataRetriever.setDataSource(MediaDataSource)` + `getFrameAtTime`, lalu hasil JPEG base64
+dikirim balik ke JS lewat `window.__nsThumbEvent`. Bila opsi Enkripsi thumbnail aktif, JS menyimpan
+thumbnail ke cache native (`thumbCacheSet/Get/Remove/Clear`); file cache di `files/ns_thumbs`
+dienkripsi AES-256-GCM dengan kunci Android Keystore alias `neversaved_thumb_key_v1`.
+
+Gesture Back Android ditangani `onBackPressed`: bila pemutar native terbuka, pemutar ditutup lebih
+dulu; selain itu diteruskan ke handler riwayat navigasi web (`__nsHandleBack`) sebelum keluar aplikasi.
+
+### Catatan cakupan
+
+APK ini adalah **shell Capacitor (WebView)** dengan modul native untuk unduhan, streaming/pemutar
+media, thumbnail, privasi (kunci aplikasi, FLAG_SECURE, cache thumbnail terenkripsi), secure store,
+dan navigasi Back. Seluruh UI dan klien Telegram (GramJS) masih berjalan sebagai web app di dalam
+WebView; ini belum merupakan aplikasi Android native penuh yang menulis ulang UI dan klien Telegram
+ke Java/Kotlin. Fitur enkripsi drive (Tahap 4) hanya berlaku untuk drive baru yang dibuat terenkripsi;
+drive lama format NSV1 tetap tidak terenkripsi sampai dibuat drive baru.
 
 ## Ikon & splash
 
@@ -130,4 +156,5 @@ tools/gen_assets.mjs            Generator ikon launcher & splash (dari tools/ico
 
 - Sesi login dan kunci drive disimpan terenkripsi AES-256-GCM di SharedPreferences dengan kunci Android Keystore (tidak bisa diekspor), sehingga APK tidak meminta sandi setiap dibuka. Data terhapus saat **Kunci** / **Keluar akun** ditekan atau aplikasi di-uninstall.
 - Brankas kredensial Telegram (API ID, API Hash, sesi) tetap dienkripsi AES-256-GCM di `localStorage` WebView dengan kata sandi perangkat; kata sandi perangkat hanya diminta jika secure store tidak tersedia (misal setelah restore ke perangkat lain).
+- Cache thumbnail terenkripsi (bila opsi Enkripsi thumbnail diaktifkan) disimpan di penyimpanan internal aplikasi dengan AES-256-GCM kunci Android Keystore dan dihapus saat opsi dimatikan, cache dibersihkan, logout, atau uninstall. Kunci aplikasi memakai verifikasi perangkat bawaan Android; aplikasi tidak menyimpan PIN/pola/sidik jari sendiri.
 - Tidak ada unduhan/salinan file otomatis ke penyimpanan perangkat; file tetap di Telegram sampai kamu menekan Unduh/Simpan.
