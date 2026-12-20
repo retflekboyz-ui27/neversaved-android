@@ -1,12 +1,15 @@
 package com.nevercry.neversaved;
 
 import android.content.ContentValues;
+import android.content.SharedPreferences;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.widget.Toast;
@@ -16,8 +19,19 @@ import com.getcapacitor.BridgeActivity;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 public class MainActivity extends BridgeActivity {
+    private static final String SECURE_PREFS = "neversaved_secure";
+    private static final String SECURE_KEY_ALIAS = "neversaved_secure_key_v1";
+    private static final Object SECURE_LOCK = new Object();
+
     private OutputStream dlOut;
     private Uri dlUri;
     private File dlFile;
@@ -27,11 +41,13 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (bridge != null && bridge.getWebView() != null) {
-            bridge.getWebView().addJavascriptInterface(new DownloadBridge(), "NeversavedNative");
+            bridge.getWebView().addJavascriptInterface(new NativeBridge(), "NeversavedNative");
         }
     }
 
-    private class DownloadBridge {
+    public class NativeBridge {
+        // ---------- Unduhan native ----------
+
         @JavascriptInterface
         public void begin(String name, String mime) {
             cancelInternal();
@@ -123,6 +139,95 @@ public class MainActivity extends BridgeActivity {
         public void cancel() {
             cancelInternal();
         }
+
+        // ---------- Penyimpanan aman (Android Keystore AES-GCM) ----------
+        // Dipakai web app untuk menyimpan sesi login dan kunci drive terenkripsi
+        // di SharedPreferences, supaya membuka ulang APK tidak meminta sandi lagi.
+
+        @JavascriptInterface
+        public String secureGet(String name) {
+            if (name == null || name.isEmpty()) return null;
+            synchronized (SECURE_LOCK) {
+                try {
+                    SharedPreferences prefs = getSharedPreferences(SECURE_PREFS, MODE_PRIVATE);
+                    String stored = prefs.getString("k_" + name, null);
+                    if (stored == null) return null;
+                    return secureDecrypt(stored);
+                } catch (Exception e) {
+                    return null;
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public boolean secureSet(String name, String value) {
+            if (name == null || name.isEmpty() || value == null) return false;
+            synchronized (SECURE_LOCK) {
+                try {
+                    String encrypted = secureEncrypt(value);
+                    SharedPreferences prefs = getSharedPreferences(SECURE_PREFS, MODE_PRIVATE);
+                    return prefs.edit().putString("k_" + name, encrypted).commit();
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public void secureRemove(String name) {
+            if (name == null || name.isEmpty()) return;
+            synchronized (SECURE_LOCK) {
+                try {
+                    SharedPreferences prefs = getSharedPreferences(SECURE_PREFS, MODE_PRIVATE);
+                    prefs.edit().remove("k_" + name).commit();
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private SecretKey getOrCreateSecretKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(SECURE_KEY_ALIAS)) {
+            KeyStore.Entry entry = ks.getEntry(SECURE_KEY_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) {
+                return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            }
+            ks.deleteEntry(SECURE_KEY_ALIAS);
+        }
+        KeyGenerator generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore"
+        );
+        generator.init(
+            new KeyGenParameterSpec.Builder(
+                SECURE_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        );
+        return generator.generateKey();
+    }
+
+    private String secureEncrypt(String plain) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey());
+        byte[] iv = cipher.getIV();
+        byte[] ct = cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8));
+        return Base64.encodeToString(iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(ct, Base64.NO_WRAP);
+    }
+
+    private String secureDecrypt(String stored) throws Exception {
+        int idx = stored.indexOf(':');
+        if (idx <= 0) throw new IllegalArgumentException("Format data aman tidak valid");
+        byte[] iv = Base64.decode(stored.substring(0, idx), Base64.NO_WRAP);
+        byte[] ct = Base64.decode(stored.substring(idx + 1), Base64.NO_WRAP);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), new GCMParameterSpec(128, iv));
+        return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
     }
 
     private void cancelInternal() {

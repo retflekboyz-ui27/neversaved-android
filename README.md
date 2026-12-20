@@ -22,8 +22,10 @@ APK dibangun **otomatis di GitHub Actions** setiap kali ada push ke `main` (atau
   - Pindah file ke sampah → pulihkan → hapus permanen.
   - Arsipkan/keluarkan dari arsip lewat filter di halaman File.
   - Unggah versi baru file; semua versi lama bisa diunduh dari detail file.
-- **Galeri & streaming** — swipe foto/video, streaming video/audio via Service Worker + Range request, thumbnail gambar/video.
-- **Lainnya** — berbagi, jeda/lanjutkan transfer, pengaturan (tema, grid, batas ukuran file, retry, transfer paralel), sesi login bertahan saat refresh (kata sandi perangkat tetap diminta setelah aplikasi ditutup).
+- **Fitur**
+  - **Tidak minta sandi tiap buka APK** — sesi login dan kunci drive disimpan terenkripsi di Android Keystore; baru minta sandi lagi jika kamu menekan **Kunci** atau **Keluar akun** (atau setelah uninstall).
+  - **Galeri & streaming** — swipe foto/video, streaming video/audio via Service Worker + Range request, thumbnail gambar/video.
+  - **Lainnya** — berbagi, jeda/lanjutkan transfer, pengaturan (tema, grid, batas ukuran file, retry, transfer paralel), ikon launcher & splash dari logo kaca Neversaved.
 
 ## Cara kerja APK
 
@@ -36,9 +38,25 @@ Repo ini adalah *shell* Android (Capacitor 6). Workflow GitHub Actions:
 
 Aplikasi memuat web app dari aset lokal (`https://localhost` lewat Capacitor), jadi tidak bergantung pada server Vercel saat dibuka.
 
+## Sesi tetap masuk (tidak minta sandi tiap buka APK)
+
+- Sesi login Telegram dan kunci enkripsi drive disimpan di penyimpanan aman perangkat:
+  `SharedPreferences` (`neversaved_secure`) yang dienkripsi **AES-256-GCM** dengan kunci
+  **Android Keystore** (kunci tidak bisa diekspor, tersimpan di perangkat).
+- Saat APK dibuka ulang, web app membaca sesi + kunci drive lewat bridge `NeversavedNative`
+  (`secureGet`) sehingga langsung masuk ke drive tanpa diminta kata sandi perangkat maupun
+  kata sandi enkripsi drive.
+- Sesi/kunci baru dihapus jika pengguna menekan **Kunci** di Pengaturan → Keamanan (drive harus
+  dibuka lagi dengan kata sandi enkripsi/kode pemulihan), memilih **Keluar akun** /
+  **Keluar dan hapus data perangkat**, atau saat aplikasi di-uninstall.
+- Jika kunci Keystore tidak bisa dipakai (misal data dipulihkan ke perangkat lain), aplikasi
+  otomatis kembali meminta kata sandi seperti biasa.
+
 ### Bridge unduhan native
 
-`android/app/src/main/java/com/nevercry/neversaved/MainActivity.java` menambahkan `JavascriptInterface` bernama `NeversavedNative`. Saat web memanggil `saveBlob()`, file dikirim per 512 KB (base64) dan ditulis ke:
+`android/app/src/main/java/com/nevercry/neversaved/MainActivity.java` menambahkan
+`JavascriptInterface` bernama `NeversavedNative`. Saat web memanggil `saveBlob()`, file dikirim
+per 512 KB (base64) dan ditulis ke:
 
 - `Download/Neversaved/<nama file>` (Android 10+ lewat MediaStore), atau
 - folder Downloads publik / folder aplikasi di Android lama.
@@ -47,13 +65,19 @@ Toast konfirmasi lokasi penyimpanan akan muncul setelah unduhan selesai.
 
 ## Ikon & splash
 
-Ikon launcher adaptif (vektor) ada di `android/app/src/main/res/mipmap-anydpi-v26/` dan `drawable/ic_launcher_*.xml`, sedangkan PNG legacy per densitas serta splash screen gelap dibuat ulang oleh:
+Ikon launcher adaptif, PNG legacy per densitas, dan splash screen hitam dengan logo kaca
+Neversaved dibuat dari gambar asli `tools/icon-source.jpg` oleh:
 
 ```sh
-python3 tools/gen_assets.py
+npm install
+node tools/gen_assets.mjs
 ```
 
-Skrip ini menggambar ulang logo Neversaved (panah unggah putih di atas kotak gradasi gelap) tanpa dependensi eksternal.
+Skrip memotong kotak kaca dari latar hitam, memberi topeng rounded-rect transparan, lalu
+menulis ulang seluruh `android/app/src/main/res/mipmap-*`, `drawable*/splash.png`, dan
+resource adaptive icon (`mipmap-anydpi-v26/` + `values/ic_launcher_background.xml`).
+Ikon web (`icon-192.png`, `icon-512.png`, `apple-icon.png`) dibuat dengan
+`node tools/gen_assets.mjs ../neversaved/public`.
 
 ## Development lokal (opsional)
 
@@ -78,11 +102,11 @@ cd android && ./gradlew assembleDebug
 android/                        Proyek Android (Capacitor 6, Gradle 8.2.1, AGP 8.2.1)
 capacitor.config.ts             appId com.nevercry.neversaved, webDir www
 www/                            Aset web (diisi saat build CI)
-tools/gen_assets.py             Generator ikon launcher & splash
+tools/gen_assets.mjs            Generator ikon launcher & splash (dari tools/icon-source.jpg)
 ```
 
 ## Keamanan & catatan
 
-- Kunci drive hanya disimpan di `sessionStorage` selama sesi aplikasi; jika aplikasi ditutup, buka lagi dengan kata sandi enkripsi atau kode pemulihan.
-- Kredensial Telegram (API ID, API Hash, sesi) disimpan terenkripsi AES-256-GCM di perangkat dengan kata sandi perangkat.
+- Sesi login dan kunci drive disimpan terenkripsi AES-256-GCM di SharedPreferences dengan kunci Android Keystore (tidak bisa diekspor), sehingga APK tidak meminta sandi setiap dibuka. Data terhapus saat **Kunci** / **Keluar akun** ditekan atau aplikasi di-uninstall.
+- Brankas kredensial Telegram (API ID, API Hash, sesi) tetap dienkripsi AES-256-GCM di `localStorage` WebView dengan kata sandi perangkat; kata sandi perangkat hanya diminta jika secure store tidak tersedia (misal setelah restore ke perangkat lain).
 - Tidak ada unduhan/salinan file otomatis ke penyimpanan perangkat; file tetap di Telegram sampai kamu menekan Unduh/Simpan.
