@@ -294,7 +294,7 @@ public class MainActivity extends BridgeActivity {
         streamSessions.remove(id, session);
     }
 
-    private static String jsString(String value) {
+    static String jsString(String value) {
         if (value == null) return "null";
         StringBuilder sb = new StringBuilder("\"");
         for (int i = 0; i < value.length(); i++) {
