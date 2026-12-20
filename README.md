@@ -37,7 +37,8 @@ Salinan cadangan keystore + kata sandinya disimpan **di luar repo** (folder priv
   - Unggah versi baru file; semua versi lama bisa diunduh dari detail file.
 - **Fitur**
   - **Tidak minta sandi tiap buka APK** — sesi login dan kunci drive disimpan terenkripsi di Android Keystore; baru minta sandi lagi jika kamu menekan **Kunci** atau **Keluar akun** (atau setelah uninstall).
-  - **Galeri & streaming** — swipe foto/video, streaming video/audio via Service Worker + Range request, thumbnail gambar/video.
+  - **Galeri & streaming** — swipe foto/video, streaming video/audio langsung via Range request (di APK memakai bridge native `NeversavedNative.streamWrite/streamEnd/streamFail`, bukan Service Worker) tanpa mengunduh seluruh file, thumbnail gambar/video dari frame stream, dan tap area tengah untuk menyembunyikan/menampilkan bilah atas & bawah.
+  - **Navigasi kembali** — gesture/tombol Back Android kembali ke tab/halaman sebelumnya (menutup galeri, detail, dialog, atau subhalaman Pengaturan lebih dulu) dan hanya keluar aplikasi dari halaman awal.
   - **Lainnya** — berbagi, jeda/lanjutkan transfer, pengaturan (tema, grid, batas ukuran file, retry, transfer paralel), ikon launcher & splash dari logo kaca Neversaved.
 
 ## Cara kerja APK
@@ -47,7 +48,7 @@ Repo ini adalah *shell* Android (Capacitor 6). Workflow GitHub Actions:
 1. Mengambil source web dari repo publik [`retflekboyz-ui27/neversaved`](https://github.com/retflekboyz-ui27/neversaved).
 2. Menjalankan `npm run build:android` (Next.js static export ke `.next-export`).
 3. Menyalin hasil export ke `www/`.
-4. `npx cap sync android` lalu `./gradlew assembleDebug`.
+4. `npx cap sync android` lalu `./gradlew assembleRelease` (ditandatangani keystore rilis dari Secrets).
 
 Aplikasi memuat web app dari aset lokal (`https://localhost` lewat Capacitor), jadi tidak bergantung pada server Vercel saat dibuka.
 
@@ -65,7 +66,7 @@ Aplikasi memuat web app dari aset lokal (`https://localhost` lewat Capacitor), j
 - Jika kunci Keystore tidak bisa dipakai (misal data dipulihkan ke perangkat lain), aplikasi
   otomatis kembali meminta kata sandi seperti biasa.
 
-### Bridge unduhan native
+### Bridge unduhan & streaming native
 
 `android/app/src/main/java/com/nevercry/neversaved/MainActivity.java` menambahkan
 `JavascriptInterface` bernama `NeversavedNative`. Saat web memanggil `saveBlob()`, file dikirim
@@ -75,6 +76,13 @@ per 512 KB (base64) dan ditulis ke:
 - folder Downloads publik / folder aplikasi di Android lama.
 
 Toast konfirmasi lokasi penyimpanan akan muncul setelah unduhan selesai.
+
+Untuk streaming video/audio, `MainActivity` mencegat request `https://localhost/__ns_stream/...`
+lewat `WebViewClient` (termasuk `Range` request), lalu meminta potongan byte terenkripsi dari
+halaman web via `__nsNativeStreamStart/Pull/Cancel` dan `NeversavedNative.streamWrite/streamEnd/streamFail`.
+Dengan begitu video langsung diputar dan thumbnail video bisa dibuat tanpa menunggu unduhan penuh
+maupun bergantung pada Service Worker. Gesture Back Android diteruskan ke handler riwayat navigasi
+web (`__nsHandleBack`) sebelum keluar aplikasi.
 
 ## Ikon & splash
 
@@ -102,7 +110,7 @@ git clone https://github.com/retflekboyz-ui27/neversaved.git web-src
 cd web-src && npm install && npm run build:android && cd ..
 rm -rf www && mkdir www && cp -R web-src/.next-export/. www/
 
-# 2. Sinkronkan & build
+# 2. Sinkronkan & build (debug lokal; CI memakai assembleRelease + signing)
 npm ci
 npx cap sync android
 cd android && ./gradlew assembleDebug
