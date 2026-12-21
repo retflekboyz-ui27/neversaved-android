@@ -40,6 +40,7 @@ Salinan cadangan keystore + kata sandinya disimpan **di luar repo** (folder priv
   - **Galeri & streaming** — swipe foto/video, streaming video/audio langsung tanpa mengunduh seluruh file, thumbnail gambar/video (video memakai `MediaMetadataRetriever` native), dan tap area tengah untuk menyembunyikan/menampilkan bilah atas & bawah.
   - **Pemutar media native Android** — video dan audio diputar oleh `MediaPlayer` + `TextureView` + `BridgeMediaDataSource` (membaca potongan byte terenkripsi dari stream Telegram), **bukan** elemen `<video>` WebView. Kontrol native: putar/jeda, seek bar, posisi/waktu, tombol kembali, tap untuk sembunyikan kontrol, auto-hide, lanjut posisi terakhir, dan autoplay ke item berikutnya. Tetap berada di atas WebView sehingga halaman web tetap hidup.
   - **Privasi native (Pengaturan → Keamanan → Privasi)** — tiga opsi yang benar-benar berfungsi di APK: **Kunci aplikasi** (verifikasi PIN/pola/sidik jari/kunci layar perangkat lewat `KeyguardManager` saat membuka aplikasi dan saat kembali dari latar belakang; batal = aplikasi ditutup), **Blokir tangkapan layar** (`WindowManager.LayoutParams.FLAG_SECURE`, tersimpan permanen), dan **Enkripsi thumbnail** (cache thumbnail permanen di `files/ns_thumbs`, dienkripsi AES-256-GCM dengan kunci Android Keystore; mematikan opsi langsung menghapus cache).
+  - **Seleksi file** — tombol **Pilih** di halaman File mengaktifkan mode seleksi: tap kartu/baris untuk memilih satu per satu, **Pilih semua** untuk memilih seluruh file di folder/filter aktif, lalu aksi massal (Unduh, Arsipkan, Pindah ke sampah, Pulihkan, atau Hapus permanen). Back Android membatalkan mode seleksi lebih dulu.
   - **Navigasi kembali** — gesture/tombol Back Android kembali ke tab/halaman sebelumnya (menutup galeri, detail, dialog, atau subhalaman Pengaturan lebih dulu) dan hanya keluar aplikasi dari halaman awal.
   - **Lainnya** — berbagi, jeda/lanjutkan transfer, pengaturan (tema, grid, batas ukuran file, retry, transfer paralel), ikon launcher & splash dari logo kaca Neversaved.
 
@@ -91,6 +92,8 @@ Untuk streaming video/audio, ada dua jalur native di `MainActivity`:
 2. **Fallback WebView** — `MainActivity` tetap bisa mencegat request `https://localhost/__ns_stream/...`
    lewat `WebViewClient` (termasuk `Range` request) dan menyajikan `JsStreamSession` sebagai
    `WebResourceResponse` untuk browser/fallback web.
+
+`MediaPlayer` dijalankan di `HandlerThread` khusus (`ns-native-player`) agar pembacaan awal data source (yang bisa sinkron saat `setDataSource`) tidak memblokir UI thread WebView yang menjalankan jembatan JS. `BridgeMediaDataSource.readAt` mengembalikan data begitu potongan pertama tersedia (tidak menunggu seluruh permintaan), dan `NativePlayerOverlay` hanya menampilkan satu tombol putar/jeda setelah media siap.
 
 Thumbnail video di APK dibuat oleh `requestVideoThumb(token, size, name)` di thread terpisah memakai
 `MediaMetadataRetriever.setDataSource(MediaDataSource)` + `getFrameAtTime`, lalu hasil JPEG base64

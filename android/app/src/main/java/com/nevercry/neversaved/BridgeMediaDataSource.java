@@ -44,29 +44,28 @@ final class BridgeMediaDataSource extends MediaDataSource {
                 closeSessionLocked();
                 session = host.openStreamSession(token, position, size - 1);
                 nextPosition = position;
-            }
-            int total = 0;
-            while (total < want) {
-                if (closed) return total > 0 ? total : -1;
-                JsStreamSession current = session;
-                if (current == null) break;
-                int n;
-                try {
-                    n = current.read(buffer, offset + total, want - total);
-                } catch (IOException e) {
-                    if (!closed) {
-                        closeSessionLocked();
-                        throw e;
-                    }
-                    return total > 0 ? total : -1;
+                if (closed) {
+                    closeSessionLocked();
+                    return -1;
                 }
-                if (n <= 0) break;
-                total += n;
             }
-            if (closed) return total > 0 ? total : -1;
-            if (total > 0) {
-                nextPosition = position + total;
-                return total;
+            JsStreamSession current = session;
+            if (current == null) return -1;
+            int n;
+            try {
+                // Kembalikan begitu ada data (boleh sebagian dari `want`) supaya
+                // MediaPlayer bisa segera membaca header/memulai pemutaran.
+                n = current.read(buffer, offset, want);
+            } catch (IOException e) {
+                if (!closed) {
+                    closeSessionLocked();
+                    throw e;
+                }
+                return -1;
+            }
+            if (n > 0) {
+                nextPosition = position + n;
+                return n;
             }
             closeSessionLocked();
             return -1;

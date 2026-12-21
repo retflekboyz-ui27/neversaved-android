@@ -1,6 +1,5 @@
 package com.nevercry.neversaved;
 
-import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Matrix;
@@ -9,6 +8,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -27,9 +27,13 @@ import java.util.Locale;
 
 /**
  * Pemutar media native Android (MediaPlayer + TextureView) untuk video dan audio.
- * Tidak memakai elemen <video> WebView. Kontrol dibuat native: tap area media
- * untuk menyembunyikan/menampilkan bilah atas & bawah, tombol putar/jeda,
- * seek bar, posisi/waktu, serta tombol Back Android.
+ * Tidak memakai elemen <video> WebView.
+ *
+ * MediaPlayer dibuat dan dijalankan di HandlerThread khusus. Ini penting karena
+ * MediaPlayer dapat memanggil MediaDataSource.readAt secara sinkron pada thread
+ * pembuatnya; jika itu terjadi di UI thread, permintaan data ke halaman web
+ * (yang juga dieksekusi di UI thread WebView) akan saling menunggu (deadlock).
+ * Dengan thread terpisah, UI thread tetap bebas menjalankan jembatan JS.
  */
 public class NativePlayerOverlay extends FrameLayout implements TextureView.SurfaceTextureListener {
     public interface Listener {
@@ -41,7 +45,7 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
     private final String title;
     private final boolean audioOnly;
     private final long startAtMs;
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private Listener listener;
     private TextureView texture;
@@ -53,16 +57,18 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
     private TextView durationView;
     private SeekBar seekBar;
 
-    private MediaPlayer player;
-    private Surface surface;
-    private boolean prepared = false;
-    private boolean finished = false;
+    private HandlerThread playerThread;
+    private Handler playerHandler;
+    private volatile MediaPlayer player;
+    private volatile Surface surface;
+    private volatile boolean prepared = false;
+    private volatile boolean finished = false;
     private boolean seeking = false;
     private boolean controlsVisible = true;
     private boolean sourceClosed = false;
     private long durationMs = 0;
-    private int videoW = 0;
-    private int videoH = 0;
+    private volatile int videoW = 0;
+    private volatile int videoH = 0;
 
     private final Runnable hideRunnable = new Runnable() {
         @Override
@@ -78,17 +84,18 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
         @Override
         public void run() {
             if (finished) return;
-            if (player != null && prepared && durationMs > 0) {
+            MediaPlayer mp = player;
+            if (mp != null && prepared && durationMs > 0) {
                 try {
                     if (!seeking) {
-                        int pos = player.getCurrentPosition();
+                        int pos = mp.getCurrentPosition();
                         int prog = (int) Math.max(0, Math.min(1000, Math.round(pos * 1000.0 / durationMs)));
                         seekBar.setProgress(prog);
                         currentView.setText(fmtTime(pos));
                     }
                 } catch (Exception ignored) {}
             }
-            if (!finished) handler.postDelayed(this, 500);
+            if (!finished) mainHandler.postDelayed(this, 500);
         }
     };
 
@@ -114,6 +121,11 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
         setOnClickListener(v -> toggleControls());
 
         buildUi();
+
+        HandlerThread thread = new HandlerThread("ns-native-player");
+        thread.start();
+        playerThread = thread;
+        playerHandler = new Handler(thread.getLooper());
     }
 
     private int dp(int value) {
@@ -150,12 +162,12 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
         placeholder.setClickable(true);
         placeholder.setOnClickListener(v -> toggleControls());
 
-        TextView icon = new TextView(getContext());
-        icon.setText(audioOnly ? "♫" : "▶");
-        icon.setTextColor(Color.WHITE);
-        icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 54);
-        icon.setGravity(Gravity.CENTER);
-        placeholder.addView(icon);
+        TextView loading = new TextView(getContext());
+        loading.setText("Menyiapkan media...");
+        loading.setTextColor(0xFFB8B8C0);
+        loading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        loading.setGravity(Gravity.CENTER);
+        placeholder.addView(loading);
 
         TextView name = new TextView(getContext());
         name.setText(title);
@@ -219,6 +231,7 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
         centerButton.setBackground(circle);
         int pad = dp(16);
         centerButton.setPadding(pad, pad, pad, pad);
+        centerButton.setVisibility(View.INVISIBLE);
         centerButton.setOnClickListener(v -> togglePlay());
         FrameLayout.LayoutParams centerLp = new FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER);
         addView(centerButton, centerLp);
@@ -279,15 +292,16 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
             @Override
             public void onStartTrackingTouch(SeekBar sb) {
                 seeking = true;
-                handler.removeCallbacks(hideRunnable);
+                mainHandler.removeCallbacks(hideRunnable);
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar sb) {
                 seeking = false;
-                if (player != null && prepared && durationMs > 0) {
+                MediaPlayer mp = player;
+                if (mp != null && prepared && durationMs > 0) {
                     try {
-                        player.seekTo((int) ((long) sb.getProgress() * durationMs / 1000L));
+                        mp.seekTo((int) ((long) sb.getProgress() * durationMs / 1000L));
                     } catch (Exception ignored) {}
                 }
                 showControls();
@@ -295,8 +309,15 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
         });
     }
 
-    private void initPlayer() {
-        if (finished || player != null) return;
+    /* ---------- thread pemutar ---------- */
+
+    private void initPlayerOnPlayerThread() {
+        if (finished) return;
+        Surface s = surface;
+        if (s == null) {
+            postError("Permukaan video belum tersedia.");
+            return;
+        }
         try {
             MediaPlayer mp = new MediaPlayer();
             player = mp;
@@ -307,82 +328,105 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(contentType)
                 .build());
-            mp.setDataSource(source);
-            if (surface != null) mp.setSurface(surface);
-            mp.setOnPreparedListener(this::onPrepared);
-            mp.setOnCompletionListener(this::onCompletion);
+            mp.setSurface(s);
+            mp.setOnPreparedListener(this::onPreparedPlayerThread);
+            mp.setOnCompletionListener(m -> mainHandler.post(() -> {
+                if (!finished) finishWithEvent("ended", durationMs, durationMs, null);
+            }));
             mp.setOnErrorListener((m, what, extra) -> {
-                finishWithEvent("error", safeCurrentPosition(), durationMs, "Media tidak dapat diputar (kode " + what + "/" + extra + ")");
+                postError("Media tidak dapat diputar (kode " + what + "/" + extra + ")");
                 return true;
             });
             mp.setOnVideoSizeChangedListener((m, width, height) -> {
                 videoW = width;
                 videoH = height;
-                updateTextureTransform();
+                mainHandler.post(this::updateTextureTransform);
             });
             mp.setOnInfoListener((m, what, extra) -> false);
+            mp.setDataSource(source);
+            if (finished) return;
             mp.prepareAsync();
         } catch (Throwable t) {
-            finishWithEvent("error", 0, 0, "Gagal membuka media: " + messageOf(t));
+            final String msg = "Gagal membuka media: " + messageOf(t);
+            postError(msg);
         }
     }
 
-    private void onPrepared(MediaPlayer mp) {
+    private void postError(final String message) {
+        final long pos = safeCurrentPosition();
+        final long dur = durationMs;
+        mainHandler.post(() -> {
+            if (!finished) finishWithEvent("error", pos, dur, message);
+        });
+    }
+
+    private void onPreparedPlayerThread(MediaPlayer mp) {
         if (finished) return;
-        prepared = true;
         long d = 0;
         try {
             d = mp.getDuration();
         } catch (Exception ignored) {}
-        durationMs = Math.max(0, d);
-        durationView.setText(fmtTime(durationMs));
-        placeholder.setVisibility(View.GONE);
-        if (videoW > 0 && videoH > 0) updateTextureTransform();
-        if (startAtMs > 0 && durationMs > 0 && startAtMs < durationMs) {
+        final long duration = Math.max(0, d);
+        durationMs = duration;
+        if (startAtMs > 0 && duration > 0 && startAtMs < duration) {
             try {
                 mp.seekTo((int) startAtMs);
-                currentView.setText(fmtTime(startAtMs));
             } catch (Exception ignored) {}
         }
+        if (finished) return;
         try {
             mp.start();
-        } catch (Exception ignored) {}
+        } catch (Throwable t) {
+            postError("Gagal memutar media: " + messageOf(t));
+            return;
+        }
+        mainHandler.post(() -> onPreparedUi(duration));
+    }
+
+    private void onPreparedUi(long duration) {
+        if (finished) return;
+        prepared = true;
+        durationView.setText(fmtTime(duration));
+        if (startAtMs > 0 && duration > 0 && startAtMs < duration) {
+            currentView.setText(fmtTime(startAtMs));
+        }
+        placeholder.setVisibility(View.GONE);
+        if (videoW > 0 && videoH > 0) updateTextureTransform();
         updatePlayIcon();
         startTicker();
         showControls();
     }
 
-    private void onCompletion(MediaPlayer mp) {
-        finishWithEvent("ended", durationMs, durationMs, null);
-    }
-
     private long safeCurrentPosition() {
-        if (player != null && prepared) {
+        MediaPlayer mp = player;
+        if (mp != null && prepared) {
             try {
-                return Math.max(0, player.getCurrentPosition());
+                return Math.max(0, mp.getCurrentPosition());
             } catch (Exception ignored) {}
         }
         return 0;
     }
 
     private boolean safeIsPlaying() {
-        if (player == null || !prepared) return false;
+        MediaPlayer mp = player;
+        if (mp == null || !prepared) return false;
         try {
-            return player.isPlaying();
+            return mp.isPlaying();
         } catch (Exception e) {
             return false;
         }
     }
 
     private void togglePlay() {
-        if (finished || player == null || !prepared) return;
+        MediaPlayer mp = player;
+        if (finished || mp == null || !prepared) return;
         try {
-            if (player.isPlaying()) {
-                player.pause();
+            if (mp.isPlaying()) {
+                mp.pause();
                 updatePlayIcon();
                 showControls();
             } else {
-                player.start();
+                mp.start();
                 updatePlayIcon();
                 showControls();
             }
@@ -397,18 +441,19 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
     }
 
     private void startTicker() {
-        handler.removeCallbacks(ticker);
-        handler.post(ticker);
+        mainHandler.removeCallbacks(ticker);
+        mainHandler.post(ticker);
     }
 
     private void applyControlsVisibility(boolean visible) {
         controlsVisible = visible;
         int v = visible ? View.VISIBLE : View.INVISIBLE;
+        int cv = visible && prepared ? View.VISIBLE : View.INVISIBLE;
         topBar.setVisibility(v);
         bottomBar.setVisibility(v);
-        centerButton.setVisibility(v);
+        centerButton.setVisibility(cv);
         if (visible) scheduleAutoHide();
-        else handler.removeCallbacks(hideRunnable);
+        else mainHandler.removeCallbacks(hideRunnable);
     }
 
     private void showControls() {
@@ -422,9 +467,9 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
     }
 
     private void scheduleAutoHide() {
-        handler.removeCallbacks(hideRunnable);
-        if (controlsVisible && safeIsPlaying()) {
-            handler.postDelayed(hideRunnable, 3500L);
+        mainHandler.removeCallbacks(hideRunnable);
+        if (controlsVisible && prepared && safeIsPlaying()) {
+            mainHandler.postDelayed(hideRunnable, 3500L);
         }
     }
 
@@ -432,10 +477,12 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
         if (texture == null) return;
         int vw = texture.getWidth();
         int vh = texture.getHeight();
-        if (vw <= 0 || vh <= 0 || videoW <= 0 || videoH <= 0) return;
-        float fit = Math.min((float) vw / (float) videoW, (float) vh / (float) videoH);
-        float scaleX = (float) videoW * fit / (float) vw;
-        float scaleY = (float) videoH * fit / (float) vh;
+        int iw = videoW;
+        int ih = videoH;
+        if (vw <= 0 || vh <= 0 || iw <= 0 || ih <= 0) return;
+        float fit = Math.min((float) vw / (float) iw, (float) vh / (float) ih);
+        float scaleX = (float) iw * fit / (float) vw;
+        float scaleY = (float) ih * fit / (float) vh;
         Matrix matrix = new Matrix();
         matrix.setScale(scaleX, scaleY, vw / 2f, vh / 2f);
         texture.setTransform(matrix);
@@ -462,10 +509,11 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
     }
 
     public void pauseForBackground() {
-        if (finished || player == null || !prepared) return;
+        MediaPlayer mp = player;
+        if (finished || mp == null || !prepared) return;
         try {
-            if (player.isPlaying()) {
-                player.pause();
+            if (mp.isPlaying()) {
+                mp.pause();
                 updatePlayIcon();
                 showControls();
             }
@@ -476,15 +524,18 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
     public void destroyQuietly() {
         if (finished) return;
         finished = true;
+        mainHandler.removeCallbacksAndMessages(null);
         listener = null;
         releasePlayer();
+        quitPlayerThread();
     }
 
     private void finishWithEvent(String type, long positionMs, long durationMs, String error) {
         if (finished) return;
         finished = true;
-        handler.removeCallbacksAndMessages(null);
+        mainHandler.removeCallbacksAndMessages(null);
         releasePlayer();
+        quitPlayerThread();
         Listener l = listener;
         listener = null;
         if (l != null) {
@@ -493,37 +544,65 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
     }
 
     private void releasePlayer() {
-        handler.removeCallbacks(ticker);
-        handler.removeCallbacks(hideRunnable);
-        // Tutup sumber lebih dulu supaya thread pembaca MediaPlayer yang sedang
-        // menunggu potongan dari JS langsung terbangun, lalu player dilepas.
+        mainHandler.removeCallbacks(ticker);
+        mainHandler.removeCallbacks(hideRunnable);
+        // Tutup sumber lebih dulu supaya thread MediaPlayer yang mungkin sedang
+        // menunggu potongan data dari JS langsung terbangun.
         if (!sourceClosed) {
             sourceClosed = true;
             try {
                 source.close();
             } catch (Exception ignored) {}
         }
-        if (player != null) {
+        Handler ph = playerHandler;
+        if (ph != null) {
+            boolean posted;
             try {
-                player.setOnPreparedListener(null);
-                player.setOnCompletionListener(null);
-                player.setOnErrorListener(null);
-                player.setOnVideoSizeChangedListener(null);
-                player.setOnInfoListener(null);
-                player.reset();
-            } catch (Exception ignored) {}
-            try {
-                player.release();
-            } catch (Exception ignored) {}
-            player = null;
+                posted = ph.post(this::releasePlayerOnThread);
+            } catch (Exception e) {
+                posted = false;
+            }
+            if (!posted) releasePlayerOnThread();
+        } else {
+            releasePlayerOnThread();
         }
-        if (surface != null) {
+    }
+
+    private void releasePlayerOnThread() {
+        MediaPlayer mp = player;
+        player = null;
+        if (mp != null) {
             try {
-                surface.release();
+                mp.setOnPreparedListener(null);
+                mp.setOnCompletionListener(null);
+                mp.setOnErrorListener(null);
+                mp.setOnVideoSizeChangedListener(null);
+                mp.setOnInfoListener(null);
+                mp.reset();
             } catch (Exception ignored) {}
-            surface = null;
+            try {
+                mp.release();
+            } catch (Exception ignored) {}
+        }
+        Surface s = surface;
+        surface = null;
+        if (s != null) {
+            try {
+                s.release();
+            } catch (Exception ignored) {}
         }
         prepared = false;
+    }
+
+    private void quitPlayerThread() {
+        HandlerThread t = playerThread;
+        playerThread = null;
+        playerHandler = null;
+        if (t != null) {
+            try {
+                t.quitSafely();
+            } catch (Exception ignored) {}
+        }
     }
 
     /* ---------- TextureView.SurfaceTextureListener ---------- */
@@ -533,7 +612,10 @@ public class NativePlayerOverlay extends FrameLayout implements TextureView.Surf
         if (finished) return;
         try {
             surface = new Surface(surfaceTexture);
-            initPlayer();
+            Handler ph = playerHandler;
+            if (ph == null || !ph.post(this::initPlayerOnPlayerThread)) {
+                finishWithEvent("error", 0, 0, "Pemutar tidak tersedia");
+            }
         } catch (Exception e) {
             finishWithEvent("error", 0, 0, "Permukaan video tidak tersedia: " + messageOf(e));
         }
