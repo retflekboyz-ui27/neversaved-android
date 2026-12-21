@@ -21,18 +21,14 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import com.getcapacitor.BridgeActivity;
-import com.getcapacitor.BridgeWebViewClient;
 
 import androidx.core.content.FileProvider;
 
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -44,9 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Locale;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -67,8 +61,6 @@ public class MainActivity extends BridgeActivity {
     private static final String PREF_SCREEN_SECURE = "screen_secure_enabled";
     private static final String PREF_THUMB_ENCRYPT = "thumb_encrypt_enabled";
     private static final int REQ_APP_LOCK = 41273;
-
-    private static final String STREAM_PREFIX = "/__ns_stream/";
 
     private final ConcurrentHashMap<Integer, JsStreamSession> streamSessions = new ConcurrentHashMap<>();
     private final AtomicInteger streamSeq = new AtomicInteger(1);
@@ -106,14 +98,6 @@ public class MainActivity extends BridgeActivity {
         if (bridge != null && bridge.getWebView() != null) {
             final WebView webView = bridge.getWebView();
             webView.addJavascriptInterface(new NativeBridge(), "NeversavedNative");
-            bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
-                @Override
-                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                    WebResourceResponse streamResponse = interceptStreamRequest(request);
-                    if (streamResponse != null) return streamResponse;
-                    return super.shouldInterceptRequest(view, request);
-                }
-            });
         }
     }
 
@@ -330,114 +314,6 @@ public class MainActivity extends BridgeActivity {
             }
         }
         return sb.append('"').toString();
-    }
-
-    /* ---------- Streaming WebView (fallback) ---------- */
-
-    private WebResourceResponse interceptStreamRequest(WebResourceRequest request) {
-        if (request == null) return null;
-        Uri uri = request.getUrl();
-        if (uri == null) return null;
-        String path = uri.getPath();
-        if (path == null || !path.startsWith(STREAM_PREFIX)) return null;
-
-        String token = Uri.decode(path.substring(STREAM_PREFIX.length()));
-        String sizeParam = uri.getQueryParameter("size");
-        String mime = uri.getQueryParameter("mime");
-        if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
-        long size;
-        try {
-            size = Long.parseLong(sizeParam == null ? "" : sizeParam.trim());
-        } catch (Exception e) {
-            size = 0;
-        }
-        if (token == null || token.isEmpty() || size <= 0) {
-            return new WebResourceResponse(
-                "text/plain",
-                "utf-8",
-                404,
-                "Not Found",
-                new HashMap<>(),
-                new ByteArrayInputStream(new byte[0])
-            );
-        }
-
-        long start = 0;
-        long end = size - 1;
-        boolean partial = false;
-        String rangeHeader = null;
-        Map<String, String> requestHeaders = request.getRequestHeaders();
-        if (requestHeaders != null) {
-            for (Map.Entry<String, String> entry : requestHeaders.entrySet()) {
-                if (entry.getKey() != null && "range".equalsIgnoreCase(entry.getKey())) {
-                    rangeHeader = entry.getValue();
-                    break;
-                }
-            }
-        }
-        if (rangeHeader != null && rangeHeader.trim().toLowerCase(Locale.US).startsWith("bytes=")) {
-            try {
-                String spec = rangeHeader.trim().substring(6).trim();
-                int comma = spec.indexOf(',');
-                if (comma >= 0) spec = spec.substring(0, comma).trim();
-                int dash = spec.indexOf('-');
-                if (dash < 0) throw new IllegalArgumentException("range");
-                String a = spec.substring(0, dash).trim();
-                String b = spec.substring(dash + 1).trim();
-                if (!a.isEmpty() || !b.isEmpty()) {
-                    partial = true;
-                    if (a.isEmpty()) {
-                        long n = Long.parseLong(b);
-                        if (n <= 0) throw new IllegalArgumentException("range");
-                        start = Math.max(0, size - n);
-                        end = size - 1;
-                    } else {
-                        start = Long.parseLong(a);
-                        end = b.isEmpty() ? size - 1 : Long.parseLong(b);
-                    }
-                    if (start < 0 || start >= size || end < start) throw new IllegalArgumentException("range");
-                    if (end >= size) end = size - 1;
-                }
-            } catch (Exception e) {
-                HashMap<String, String> headers = new HashMap<>();
-                headers.put("Content-Range", "bytes */" + size);
-                headers.put("Accept-Ranges", "bytes");
-                headers.put("Content-Length", "0");
-                return new WebResourceResponse(
-                    "text/plain",
-                    "utf-8",
-                    416,
-                    "Range Not Satisfiable",
-                    headers,
-                    new ByteArrayInputStream(new byte[0])
-                );
-            }
-        }
-
-        long length = end - start + 1;
-        int status = partial ? 206 : 200;
-        String reason = partial ? "Partial Content" : "OK";
-        HashMap<String, String> headers = new HashMap<>();
-        headers.put("Content-Type", mime);
-        headers.put("Accept-Ranges", "bytes");
-        headers.put("Content-Length", String.valueOf(length));
-        headers.put("Cache-Control", "no-store");
-        if (partial) headers.put("Content-Range", "bytes " + start + "-" + end + "/" + size);
-
-        String method = request.getMethod();
-        if ("HEAD".equalsIgnoreCase(method)) {
-            return new WebResourceResponse(
-                mime,
-                null,
-                status,
-                reason,
-                headers,
-                new ByteArrayInputStream(new byte[0])
-            );
-        }
-
-        JsStreamSession session = openStreamSession(token, start, end);
-        return new WebResourceResponse(mime, null, status, reason, headers, session);
     }
 
     private void notifyNativePlayerEvent(String type, long positionMs, long durationMs, String message) {
