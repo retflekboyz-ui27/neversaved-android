@@ -1,6 +1,7 @@
 package com.nevercry.neversaved;
 
 import android.app.KeyguardManager;
+import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -28,6 +29,8 @@ import android.widget.Toast;
 
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebViewClient;
+
+import androidx.core.content.FileProvider;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -75,6 +78,11 @@ public class MainActivity extends BridgeActivity {
     private Uri dlUri;
     private File dlFile;
     private String dlLocation;
+
+    private OutputStream shareOut;
+    private File shareFile;
+    private String shareMime;
+    private String shareName;
 
     private NativePlayerOverlay playerOverlay;
     private int savedSystemUi = 0;
@@ -234,6 +242,7 @@ public class MainActivity extends BridgeActivity {
             } catch (Exception ignored) {}
         }
         streamSessions.clear();
+        cancelShareInternal();
         super.onDestroy();
     }
 
@@ -652,6 +661,91 @@ public class MainActivity extends BridgeActivity {
             cancelInternal();
         }
 
+        // ---------- Berbagi native (Android share sheet) ----------
+
+        @JavascriptInterface
+        public void shareBegin(String name, String mime) {
+            cancelShareInternal();
+            clearShareDir();
+            String safe = name == null ? "file" : name.replace('/', '_').replace('\\', '_');
+            if (safe.isEmpty()) safe = "file";
+            File dir = new File(getCacheDir(), "share");
+            if (!dir.exists()) dir.mkdirs();
+            shareFile = new File(dir, safe);
+            shareName = safe;
+            shareMime = (mime == null || mime.isEmpty()) ? "application/octet-stream" : mime;
+            try {
+                shareOut = new FileOutputStream(shareFile);
+            } catch (Exception e) {
+                cancelShareInternal();
+                throw new RuntimeException("Gagal menyiapkan file berbagi: " + e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public void shareWrite(String base64) {
+            if (shareOut == null) throw new IllegalStateException("Berbagi belum dimulai");
+            try {
+                byte[] data = Base64.decode(base64, Base64.DEFAULT);
+                shareOut.write(data);
+            } catch (Exception e) {
+                cancelShareInternal();
+                throw new RuntimeException("Gagal menulis file berbagi: " + e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public void shareEnd() {
+            if (shareOut == null) return;
+            final File file = shareFile;
+            final String mime = (shareMime == null || shareMime.isEmpty())
+                ? "application/octet-stream"
+                : shareMime;
+            final String label = shareName == null || shareName.isEmpty() ? "file" : shareName;
+            try {
+                shareOut.flush();
+                shareOut.close();
+            } catch (Exception e) {
+                cancelShareInternal();
+                throw new RuntimeException("Gagal menyelesaikan file berbagi: " + e.getMessage());
+            }
+            shareOut = null;
+            shareFile = null;
+            shareMime = null;
+            shareName = null;
+            if (file == null || !file.exists()) return;
+            final MainActivity act = MainActivity.this;
+            act.runOnUiThread(() -> {
+                try {
+                    Uri uri = FileProvider.getUriForFile(
+                        act,
+                        act.getPackageName() + ".fileprovider",
+                        file
+                    );
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType(mime);
+                    send.putExtra(Intent.EXTRA_STREAM, uri);
+                    send.putExtra(Intent.EXTRA_SUBJECT, label);
+                    send.setClipData(ClipData.newRawUri(label, uri));
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    Intent chooser = Intent.createChooser(send, "Bagikan " + label);
+                    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    act.startActivity(chooser);
+                } catch (Exception e) {
+                    Toast.makeText(
+                        act,
+                        "Menu berbagi gagal dibuka: " + messageOf(e),
+                        Toast.LENGTH_LONG
+                    ).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void shareCancel() {
+            cancelShareInternal();
+        }
+
         // ---------- Streaming native ----------
 
         @JavascriptInterface
@@ -1049,5 +1143,36 @@ public class MainActivity extends BridgeActivity {
             dlFile = null;
         }
         dlLocation = null;
+    }
+
+    private void clearShareDir() {
+        try {
+            File dir = new File(getCacheDir(), "share");
+            File[] files = dir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    try {
+                        if (f.isFile()) f.delete();
+                    } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void cancelShareInternal() {
+        if (shareOut != null) {
+            try {
+                shareOut.close();
+            } catch (Exception ignored) {}
+            shareOut = null;
+        }
+        if (shareFile != null) {
+            try {
+                if (shareFile.exists()) shareFile.delete();
+            } catch (Exception ignored) {}
+            shareFile = null;
+        }
+        shareMime = null;
+        shareName = null;
     }
 }
