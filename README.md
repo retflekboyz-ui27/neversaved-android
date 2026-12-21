@@ -38,7 +38,7 @@ Salinan cadangan keystore + kata sandinya disimpan **di luar repo** (folder priv
 - **Fitur**
   - **Tidak minta sandi tiap buka APK** — sesi login dan kunci drive disimpan terenkripsi di Android Keystore; baru minta sandi lagi jika kamu menekan **Kunci** atau **Keluar akun** (atau setelah uninstall).
   - **Galeri & streaming** — swipe foto/video, streaming video/audio langsung tanpa mengunduh seluruh file, thumbnail gambar/video (video memakai `MediaMetadataRetriever` native), dan tap area tengah untuk menyembunyikan/menampilkan bilah atas & bawah.
-  - **Pemutar media (sama seperti versi 1.0.0)** — video dan audio diputar oleh elemen `<video>`/`<audio>` WebView dengan streaming range request lewat Service Worker (`/sw.js` → `/__ns_stream/...` → jembatan pesan ke halaman). Tidak ada intersepsi stream native, tidak ada pemutar native `MediaPlayer`, dan Service Worker tidak di-unregister. Kode pemutar native lama masih tersimpan di repo tetapi tidak dipakai UI.
+  - **Pemutar media native ExoPlayer (opsional/percepat)** — video dan audio diputar oleh `NativePlayerOverlay` berbasis **ExoPlayer (Media3)** dengan kontrol native ala galeri HP (putar/jeda, seek bar, waktu, fullscreen, auto-hide, lanjut posisi terakhir, autoplay). Data streaming diambil lewat `BridgeDataSource` → `JsStreamSession` (prefetch 3 potongan @512 KB) sehingga tetap streaming dari Telegram tanpa unduh penuh. Jika pemutar native gagal/tidak tersedia, galeri kembali ke elemen `<video>`/`<audio>` WebView + Service Worker.
   - **Privasi native (Pengaturan → Keamanan → Privasi)** — tiga opsi yang benar-benar berfungsi di APK: **Kunci aplikasi** (verifikasi PIN/pola/sidik jari/kunci layar perangkat lewat `KeyguardManager` saat membuka aplikasi dan saat kembali dari latar belakang; batal = aplikasi ditutup), **Blokir tangkapan layar** (`WindowManager.LayoutParams.FLAG_SECURE`, tersimpan permanen), dan **Enkripsi thumbnail** (cache thumbnail permanen di `files/ns_thumbs`, dienkripsi AES-256-GCM dengan kunci Android Keystore; mematikan opsi langsung menghapus cache).
   - **Seleksi file** — tombol **Pilih** di halaman File mengaktifkan mode seleksi: tap kartu/baris untuk memilih satu per satu, **Pilih semua** untuk memilih seluruh file di folder/filter aktif, lalu aksi massal (Unduh, Arsipkan, Pindah ke sampah, Pulihkan, atau Hapus permanen). Back Android membatalkan mode seleksi lebih dulu.
   - **Navigasi kembali** — gesture/tombol Back Android kembali ke tab/halaman sebelumnya (menutup galeri, detail, dialog, atau subhalaman Pengaturan lebih dulu) dan hanya keluar aplikasi dari halaman awal.
@@ -80,17 +80,16 @@ per 512 KB (base64) dan ditulis ke:
 
 Toast konfirmasi lokasi penyimpanan akan muncul setelah unduhan selesai.
 
-Untuk streaming video/audio, jalur yang dipakai adalah **Service Worker di WebView seperti versi
-1.0.0**: halaman mendaftarkan `/sw.js`, `<video>`/`<audio>` meminta `/__ns_stream/<token>?size=...`
-dengan header `Range`, lalu Service Worker meminta potongan byte ke halaman lewat `MessageChannel`
-(`handleStream` di `public/sw.js`).
+Untuk streaming video/audio di APK dipakai **pemutar native ExoPlayer (Media3)**:
 
-`MainActivity` **tidak** lagi memasang `WebViewClient` yang mencegat `/__ns_stream/...`, sehingga
-request stream ditangani Service Worker secara langsung. Method JavaScript native
-`__nsNativeStreamStart/Pull/Cancel` dan `NeversavedNative.streamWrite/streamEnd/streamFail` masih
-ada hanya untuk `MediaMetadataRetriever` thumbnail video (`requestVideoThumb` lewat
-`BridgeMediaDataSource`). Kode pemutar native (`playMedia/closeMedia`, `NativePlayerOverlay`,
-`MediaPlayer` + `TextureView`) juga masih ada di repo tetapi tidak dipanggil UI.
+- `playMedia(token, size, mime, name, startAtSec)` di `MainActivity` membuka `NativePlayerOverlay`
+  (ExoPlayer + `PlayerView` dengan kontrol native) di atas WebView.
+- `BridgeDataSource` (implementasi `DataSource` Media3) membaca byte dari `JsStreamSession` yang
+  meminta potongan dari halaman web lewat `__nsNativeStreamStart/Pull/Cancel` dan menerima data
+  lewat `NeversavedNative.streamWrite/streamEnd/streamFail`. `JsStreamSession` melakukan prefetch
+  hingga 3 potongan (≈1,5 MB) di depan dan ExoPlayer memakai buffer 5–12 detik untuk start cepat.
+- Jika bridge native tidak tersedia, galeri memakai elemen `<video>`/`<audio>` WebView dengan
+  streaming range request lewat Service Worker (`/sw.js` → `/__ns_stream/...`).
 
 **Berbagi langsung (tanpa unduh manual):** `NeversavedNative.shareBegin(name, mime)`,
 `shareWrite(base64)`, `shareEnd()`, dan `shareCancel()` menulis file ke `cache/share/<nama>` lalu

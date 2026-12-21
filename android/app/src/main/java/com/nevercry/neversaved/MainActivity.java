@@ -355,18 +355,13 @@ public class MainActivity extends BridgeActivity {
                 if (oldParent != null) oldParent.removeView(old);
             } catch (Exception ignored) {}
         }
-        BridgeMediaDataSource source;
-        try {
-            source = new BridgeMediaDataSource(this, token, size);
-        } catch (Exception e) {
-            notifyNativePlayerEvent("error", 0, 0, "Sumber media tidak tersedia.");
-            return;
-        }
         boolean audioOnly = mime != null && mime.toLowerCase(Locale.US).startsWith("audio/");
         final NativePlayerOverlay[] holder = new NativePlayerOverlay[1];
         NativePlayerOverlay overlay = new NativePlayerOverlay(
             this,
-            source,
+            token,
+            size,
+            mime,
             name,
             audioOnly,
             startAtMs,
