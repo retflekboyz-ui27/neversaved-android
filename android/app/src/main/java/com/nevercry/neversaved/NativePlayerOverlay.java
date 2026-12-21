@@ -247,9 +247,12 @@ public class NativePlayerOverlay extends FrameLayout {
         );
         addView(topBar, topLp);
 
-        playerView.setControllerVisibilityListener(visibility -> {
-            int header = visibility == View.VISIBLE ? View.VISIBLE : View.GONE;
-            if (topBar.getVisibility() != header) topBar.setVisibility(header);
+        playerView.setControllerVisibilityListener(new PlayerView.ControllerVisibilityListener() {
+            @Override
+            public void onVisibilityChanged(int visibility) {
+                int header = visibility == View.VISIBLE ? View.VISIBLE : View.GONE;
+                if (topBar.getVisibility() != header) topBar.setVisibility(header);
+            }
         });
     }
 
